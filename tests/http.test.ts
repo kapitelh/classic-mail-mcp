@@ -81,6 +81,12 @@ test('OAuth discovery, unauthenticated rejection, PKCE, origin and body size che
     });
     assert.equal(res.status, 401);
     assert.match(res.headers.get('www-authenticate') ?? '', /oauth-protected-resource/);
+    const csp = (await fetch(url + '/oauth/authorize')).headers.get('content-security-policy');
+    assert.match(csp ?? '', /form-action 'self' https:\/\/accounts\.google\.com;/);
+    assert.doesNotMatch(
+      (await fetch(url + '/')).headers.get('content-security-policy') ?? '',
+      /google/,
+    );
     const invalid = await fetch(url + '/mcp', {
       method: 'POST',
       headers: { Authorization: 'Bearer invalid' },

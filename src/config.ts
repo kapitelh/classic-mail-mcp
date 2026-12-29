@@ -135,6 +135,13 @@ export function readConfig() {
     transport,
     authMode,
     storage,
+    // Google drops its own refresh tokens after six months without use; longer has no effect.
+    refreshTokenDays: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(180)
+      .parse(process.env.REFRESH_TOKEN_DAYS ?? 180),
     accessMode: z.enum(['read-only', 'read-write']).parse(process.env.ACCESS_MODE ?? 'read-only'),
     host: z.enum(['127.0.0.1', '0.0.0.0']).parse(process.env.HOST ?? '127.0.0.1'),
     sqlitePath: process.env.SQLITE_PATH ?? 'data/classic-mail.sqlite',

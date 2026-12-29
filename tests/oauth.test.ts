@@ -1,4 +1,4 @@
-import { SignJWT } from 'jose';
+import { SignJWT, decodeJwt } from 'jose';
 import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
@@ -9,6 +9,8 @@ import {
   authenticate,
   tokenCredentials,
   CHATGPT_CALLBACK,
+  CLAUDE_CALLBACK,
+  REFRESH_REPLAY_SECONDS,
   isAllowedCallback,
   validateOAuthRequest,
   type Session,
@@ -56,12 +58,17 @@ function memoryDb() {
 test('native callback allowlist rejects remote hosts, URL ambiguity and duplicate redirects', () => {
   for (const uri of [
     CHATGPT_CALLBACK,
+    CLAUDE_CALLBACK,
     'http://127.0.0.1:32123/callback',
     'http://localhost:65535/callback/native_123',
   ])
     assert.equal(isAllowedCallback(uri), true, uri);
   for (const uri of [
     'https://evil.example/callback',
+    CLAUDE_CALLBACK + '/',
+    CLAUDE_CALLBACK + '?next=https://evil.example',
+    'https://claude.ai.evil.example/api/mcp/auth_callback',
+    'http://claude.ai/api/mcp/auth_callback',
     'http://127.0.0.1.evil.example:32123/callback',
     'http://localhost:32123@example.org/callback',
     'http://user@localhost:32123/callback',
@@ -98,6 +105,7 @@ for (const authMethod of ['none', 'client_secret_post', 'client_secret_basic'])
   for (const backend of ['firestore', 'sqlite'])
     for (const redirect of [
       CHATGPT_CALLBACK,
+      CLAUDE_CALLBACK,
       'http://127.0.0.1:32123/callback',
       'http://localhost:32124/callback/native-client',
     ])
@@ -143,6 +151,7 @@ for (const authMethod of ['none', 'client_secret_post', 'client_secret_basic'])
         authRoutes(server, proxy, base, db, secrets.consentSigningKey);
         const app = server.getApp();
         let googleChallenge: string | null = null;
+        let googleDown = false;
         const realFetch = globalThis.fetch;
         const grantedScope =
           redirect === CHATGPT_CALLBACK
@@ -158,6 +167,7 @@ for (const authMethod of ['none', 'client_secret_post', 'client_secret_basic'])
                 { headers: { 'Content-Type': 'application/json' } },
               );
             assert.equal(String(input), 'https://oauth2.googleapis.com/token');
+            if (googleDown) throw new TypeError('fetch failed');
             const posted = new URLSearchParams(String(init?.body));
             if (posted.get('grant_type') === 'authorization_code') {
               assert.ok(
@@ -209,7 +219,8 @@ for (const authMethod of ['none', 'client_secret_post', 'client_secret_basic'])
             redirect_uri: redirect,
             response_type: 'code',
             scope: 'openid email',
-            resource: base,
+            // The MCP SDK canonicalizes the origin with a trailing slash.
+            resource: redirect === CHATGPT_CALLBACK ? base : base + '/',
             state: 'client-state',
             code_challenge: challenge,
             code_challenge_method: 'S256',
@@ -414,12 +425,57 @@ for (const authMethod of ['none', 'client_secret_post', 'client_secret_basic'])
             body: refresh.toString(),
           });
           assert.equal(rotated.status, 200);
-          assert.notEqual((await rotated.json()).refresh_token, tokens.refresh_token);
-          assert.equal(
-            (await app.request(base + '/oauth/token', { method: 'POST', body: refresh.toString() }))
-              .status,
-            400,
+          const next = await rotated.json();
+          assert.notEqual(next.refresh_token, tokens.refresh_token);
+          const { exp, iat } = decodeJwt(next.refresh_token);
+          assert.equal(exp! - iat!, 180 * 24 * 3600, 'Each refresh renews the full lifetime');
+          const send = (body: URLSearchParams) =>
+            app.request(base + '/oauth/token', { method: 'POST', body: body.toString() });
+          // The first response was lost: the retry gets the same tokens, never a second rotation.
+          const retried = await send(refresh);
+          assert.equal(retried.status, 200);
+          const again = await retried.json();
+          assert.equal(again.refresh_token, next.refresh_token);
+          assert.equal(again.access_token, next.access_token);
+          assert.ok(again.expires_in <= next.expires_in);
+          assert.ok(!JSON.stringify([...rows.values()]).includes(next.refresh_token));
+          assert.equal((await send(wrongClient)).status, 400);
+          if (authMethod !== 'none') {
+            const invalid = new URLSearchParams(refresh);
+            invalid.set('client_secret', 'wrong-secret');
+            assert.equal((await (await send(invalid)).json()).error, 'invalid_client');
+            invalid.delete('client_secret');
+            assert.equal((await (await send(invalid)).json()).error, 'invalid_client');
+          }
+          // Parallel sessions sharing one token end up with one rotation.
+          const second = new URLSearchParams(refresh);
+          second.set('refresh_token', next.refresh_token);
+          const parallel = await Promise.all([send(second), send(second), send(second)]);
+          assert.deepEqual(
+            parallel.map((r) => r.status),
+            [200, 200, 200],
           );
+          const issued = await Promise.all(parallel.map((r) => r.json()));
+          assert.equal(new Set(issued.map((t) => t.refresh_token)).size, 1);
+          // An outage is reported as such and leaves the sign-in intact.
+          const third = new URLSearchParams(refresh);
+          third.set('refresh_token', issued[0].refresh_token);
+          googleDown = true;
+          assert.equal((await send(third)).status, 503);
+          googleDown = false;
+          assert.equal((await send(third)).status, 200);
+          // After the window the old token is worthless.
+          const realNow = Date.now;
+          const late = mock.method(
+            Date,
+            'now',
+            () => realNow() + (REFRESH_REPLAY_SECONDS + 1) * 1000,
+          );
+          try {
+            assert.equal((await send(refresh)).status, 400);
+          } finally {
+            late.mock.restore();
+          }
         } finally {
           fetchMock.mock.restore();
           proxy.destroy();
@@ -514,6 +570,27 @@ test('MCP bearer verification enforces signature, issuer, audience, expiry and i
       { email: 'owner@example.com', sub: 'owner' },
     );
     assert.equal(upstream, 1);
+    const request = { headers: { authorization: 'Bearer ' + (await sign()) } } as any;
+    const status = (expected: number) => (e: unknown) =>
+      e instanceof Response && e.status === expected && e.headers.has('Retry-After');
+    fetchMock.mock.mockImplementation(async () => new Response('', { status: 401 }));
+    assert.equal(await auth(request), undefined, 'A revoked Google grant still signs out');
+    fetchMock.mock.mockImplementation(async () => new Response('', { status: 502 }));
+    await assert.rejects(auth(request), status(503));
+    fetchMock.mock.mockImplementation(async () => {
+      throw new TypeError('fetch failed');
+    });
+    await assert.rejects(auth(request), status(503));
+    fetchMock.mock.mockImplementation(
+      async () =>
+        new Response(
+          JSON.stringify({ email: 'owner@example.com', email_verified: true, sub: 'owner' }),
+        ),
+    );
+    const flood = await Promise.allSettled(Array.from({ length: 125 }, () => auth(request)));
+    const limited = flood.filter((r) => r.status === 'rejected');
+    assert.ok(limited.length >= 5);
+    assert.ok(limited.every((r) => status(429)((r as PromiseRejectedResult).reason)));
   } finally {
     fetchMock.mock.restore();
   }

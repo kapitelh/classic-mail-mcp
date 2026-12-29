@@ -10,7 +10,7 @@ import { MailService } from './mail.js';
 import { registerTools } from './tools.js';
 import { landingPage } from './ui.js';
 
-const VERSION = '2.1.1';
+const VERSION = '2.2.0';
 async function main() {
   process.umask(0o077);
   const config = readConfig();
@@ -20,7 +20,9 @@ async function main() {
       : new SqliteStore(config.sqlitePath);
   const oauthSecrets =
     config.secrets && config.authMode === 'oauth' ? secretSchema.parse(config.secrets) : undefined;
-  const proxy = oauthSecrets ? createProxy(config.baseUrl, oauthSecrets, db) : undefined;
+  const proxy = oauthSecrets
+    ? createProxy(config.baseUrl, oauthSecrets, db, config.refreshTokenDays)
+    : undefined;
   const localSession: Session = { email: 'local-operator', sub: 'local-operator' };
   const expected =
     config.secrets && 'bearerToken' in config.secrets ? config.secrets.bearerToken : undefined;
@@ -149,9 +151,14 @@ async function main() {
     res.setHeader('Referrer-Policy', 'no-referrer');
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Frame-Options', 'DENY');
+    // Chrome applies form-action to the consent POST's redirect to Google.
+    // Permit only the configured identity provider, and only on the authorization page.
+    const isAuthorizationPage =
+      req.method === 'GET' && req.url?.split('?')[0] === '/oauth/authorize';
+    const formAction = isAuthorizationPage ? "'self' https://accounts.google.com" : "'self'";
     res.setHeader(
       'Content-Security-Policy',
-      "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+      `default-src 'none'; style-src 'unsafe-inline'; form-action ${formAction}; base-uri 'none'; frame-ancestors 'none'`,
     );
     const origin = req.headers.origin;
     if (origin && ![config.baseUrl, 'https://chatgpt.com'].includes(origin)) {

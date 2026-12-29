@@ -4,18 +4,19 @@ Secrets are read from **one** source: `APP_CONFIG_FILE` (recommended for Docker)
 
 ## Runtime environment
 
-| Variable             | Default                          | Purpose                                                                |
-| -------------------- | -------------------------------- | ---------------------------------------------------------------------- |
-| TRANSPORT            | http                             | `http` or `stdio`                                                      |
-| AUTH_MODE            | bearer for HTTP; stdio for stdio | `bearer`, `oauth`, `stdio`; HTTP never permits anonymous tools         |
-| ACCESS_MODE          | read-only                        | `read-only` = 6 tools; `read-write` = 21                               |
-| BASE_URL             | http://127.0.0.1:8080            | Exact origin, no trailing slash/path. OAuth requires HTTPS.            |
-| HOST                 | 127.0.0.1                        | Direct Node binding; Docker sets 0.0.0.0 internally                    |
-| PORT                 | 8080                             | Public HTTP port; the internal loopback gateway uses PORT+1            |
-| STORAGE              | sqlite                           | `sqlite` or `firestore`                                                |
-| SQLITE_PATH          | data/classic-mail.sqlite         | Persist this file and its WAL/SHM files; Docker uses /data/mail.sqlite |
-| GOOGLE_CLOUD_PROJECT | unset                            | Required for your Firestore deployment                                 |
-| FIRESTORE_DATABASE   | classic-mail-mcp                 | Named Firestore database                                               |
+| Variable             | Default                          | Purpose                                                                 |
+| -------------------- | -------------------------------- | ----------------------------------------------------------------------- |
+| TRANSPORT            | http                             | `http` or `stdio`                                                       |
+| AUTH_MODE            | bearer for HTTP; stdio for stdio | `bearer`, `oauth`, `stdio`; HTTP never permits anonymous tools          |
+| ACCESS_MODE          | read-only                        | `read-only` = 6 tools; `read-write` = 21                                |
+| BASE_URL             | http://127.0.0.1:8080            | Exact origin, no trailing slash/path. OAuth requires HTTPS.             |
+| REFRESH_TOKEN_DAYS   | 180                              | OAuth sign-in lifetime without use, 1–180 days; every refresh renews it |
+| HOST                 | 127.0.0.1                        | Direct Node binding; Docker sets 0.0.0.0 internally                     |
+| PORT                 | 8080                             | Public HTTP port; the internal loopback gateway uses PORT+1             |
+| STORAGE              | sqlite                           | `sqlite` or `firestore`                                                 |
+| SQLITE_PATH          | data/classic-mail.sqlite         | Persist this file and its WAL/SHM files; Docker uses /data/mail.sqlite  |
+| GOOGLE_CLOUD_PROJECT | unset                            | Required for your Firestore deployment                                  |
+| FIRESTORE_DATABASE   | classic-mail-mcp                 | Named Firestore database                                                |
 
 Cloud Run rejects SQLite configuration because its filesystem is ephemeral.
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.2.0 — 2026-12-29
+
+- Support Claude: accept the exact claude.ai connector callback and the trailing-slash or `/mcp` form of this server's own resource identifier. Claude Code uses the existing loopback callback.
+- Keep sign-ins alive: refresh tokens last 180 days and every refresh renews them (`REFRESH_TOKEN_DAYS`, previously a fixed 7 days).
+- A retried or parallel refresh within 120 seconds returns the tokens already issued. Previously a response lost during a cold start ended the sign-in.
+- Report rate limits as 429 and outages as 503 instead of 401 or 400, which made clients discard a valid sign-in.
+- Allow the consent form's redirect to Google in Chrome's `form-action` policy.
+
 ## 2.1.1 — 2026-10-28
 
 - Keep named inline text MIME parts in the message body, matching full-source parsing. Only explicitly attached text parts become downloadable attachments. This also avoids applying text charset conversion to downloadable files.

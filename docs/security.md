@@ -16,9 +16,10 @@ The application does not implement provider XOAUTH2, per-mailbox users, S/MIME, 
 - S256 PKCE, with independent upstream Google and downstream MCP verifier/challenge pairs.
 - Exact issuer and audience checks; identity scopes are verified.
 - A signed, short-lived HttpOnly Secure SameSite cookie binds consent and callback to the browser transaction.
-- Redirects are restricted to the ChatGPT callback and a narrow native loopback pattern.
+- Redirects are restricted to the exact ChatGPT and claude.ai callbacks and a narrow native loopback pattern.
 - Authorization code exchange checks the client, redirect and verifier.
-- Access and refresh tokens have separate server-side issuance records. Refresh tokens cannot be used for tools; access tokens cannot be used for refresh. Refresh is client-bound and rotated.
+- Access and refresh tokens have separate server-side issuance records. Refresh tokens cannot be used for tools; access tokens cannot be used for refresh. Refresh is client-bound and rotated. For 120 seconds a rotated token returns the tokens it was exchanged for, to the same authenticated client only; that record is encrypted with a key derived from the presented token.
+- A sign-in lasts up to 180 days without use. To end one early, remove the app's access in the Google account; the next tool call is then rejected.
 - OAuthProxy encrypts its stored token values. Document IDs hash sensitive keys. SQLite files use restricted permissions; on Cloud Run use dedicated Firestore IAM and Secret Manager.
 - Owner identity is checked using Google's userinfo endpoint; unverified decoded identity claims are never trusted.
 

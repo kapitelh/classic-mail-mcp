@@ -3,18 +3,25 @@ import type { FastMCP } from 'fastmcp';
 import type { IncomingMessage } from 'node:http';
 import type { Database } from './store.js';
 import type { Secrets } from './config.js';
-import { FirestoreTokenStore, rateLimit } from './store.js';
-import { createHash } from 'node:crypto';
+import { FirestoreTokenStore, digest, rateLimit } from './store.js';
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { SignJWT, jwtVerify, decodeJwt } from 'jose';
 
 export type Session = { email: string; sub: string };
 export const SCOPES = ['openid', 'email'];
 export const CHATGPT_CALLBACK = 'https://chatgpt.com/connector_platform_oauth_redirect';
+/** Shared by claude.ai on the web, Desktop, mobile and Cowork. Claude Code uses a loopback callback. */
+export const CLAUDE_CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
+const HOSTED_CALLBACKS: readonly string[] = [CHATGPT_CALLBACK, CLAUDE_CALLBACK];
+const CALLBACK_HINT = 'Use the ChatGPT, Claude or a native loopback callback';
+/** How long a rotated refresh token still returns the tokens it was exchanged for. */
+export const REFRESH_REPLAY_SECONDS = 120;
 
-/** Native Codex returns to a temporary loopback listener, never an arbitrary web host. */
+/** Native Codex and Claude Code return to a temporary loopback listener, never an arbitrary web host. */
 export function isAllowedCallback(uri: unknown): uri is string {
-  if (uri === CHATGPT_CALLBACK) return true;
   if (typeof uri !== 'string') return false;
+  if (HOSTED_CALLBACKS.includes(uri)) return true;
   const match =
     /^http:\/\/(?:127\.0\.0\.1|localhost):([1-9]\d{0,4})\/callback(?:\/[A-Za-z0-9_-]{1,128})?$/.exec(
       uri,
@@ -22,7 +29,12 @@ export function isAllowedCallback(uri: unknown): uri is string {
   return Boolean(match && Number(match[1]) <= 65535);
 }
 
-export function createProxy(baseUrl: string, secrets: Secrets, db: Database) {
+export function createProxy(
+  baseUrl: string,
+  secrets: Secrets,
+  db: Database,
+  refreshTokenDays = 180,
+) {
   return new OAuthProxy({
     baseUrl,
     upstreamAuthorizationEndpoint: 'https://accounts.google.com/o/oauth2/v2/auth',
@@ -40,13 +52,14 @@ export function createProxy(baseUrl: string, secrets: Secrets, db: Database) {
     // Globs only support transport matching. Routes below enforce the exact native shape
     // before registration/authorization; registered redirect URIs remain exact-match bound.
     allowedRedirectUriPatterns: [
-      CHATGPT_CALLBACK,
+      ...HOSTED_CALLBACKS,
       'http://127.0.0.1:*/callback*',
       'http://localhost:*/callback*',
     ],
     extraAuthorizationParams: { access_type: 'offline', prompt: 'consent' },
     accessTokenTtl: 900,
-    refreshTokenTtl: 7 * 24 * 3600,
+    // Sliding: every refresh issues a new token with the full lifetime.
+    refreshTokenTtl: refreshTokenDays * 24 * 3600,
     authorizationCodeTtl: 120,
     jwtSigningKey: secrets.jwtSigningKey,
     encryptionKey: secrets.encryptionKey,
@@ -79,6 +92,14 @@ export function authenticate(proxy: OAuthProxy, secrets: Secrets, db: Database, 
       console.info(JSON.stringify({ event: 'mcp_auth_rejected', stage }));
       return undefined;
     };
+    // A 401 makes clients discard a valid sign-in, so temporary problems must not produce one.
+    const unavailable = (status: 429 | 503, retryAfter: number) => {
+      console.info(JSON.stringify({ event: 'mcp_auth_unavailable', stage, status }));
+      return new Response(JSON.stringify({ error: 'temporarily_unavailable' }), {
+        status,
+        headers: { 'Content-Type': 'application/json', 'Retry-After': String(retryAfter) },
+      });
+    };
     try {
       const { payload } = await jwtVerify(
         header.slice(7),
@@ -101,8 +122,12 @@ export function authenticate(proxy: OAuthProxy, secrets: Secrets, db: Database, 
       );
       if (!SCOPES.every((s) => identityScopes.has(s))) return denied();
       stage = 'token_kind';
-      if (!(await new FirestoreTokenStore(db).get('issued-access:' + header.slice(7))))
-        return denied();
+      const issued = await new FirestoreTokenStore(db)
+        .get('issued-access:' + header.slice(7))
+        .catch(() => {
+          throw unavailable(503, 5);
+        });
+      if (!issued) return denied();
       stage = 'token_mapping';
       const tokens = await proxy.loadUpstreamTokens(header.slice(7));
       if (!tokens) return denied();
@@ -112,14 +137,21 @@ export function authenticate(proxy: OAuthProxy, secrets: Secrets, db: Database, 
         headers: { Authorization: `Bearer ${tokens.accessToken}` },
         signal: AbortSignal.timeout(8000),
         redirect: 'error',
+      }).catch(() => {
+        throw unavailable(503, 5);
       });
+      if (response.status === 429 || response.status >= 500) throw unavailable(503, 5);
       if (!response.ok) return denied();
       stage = 'owner_allowlist';
       const session = allowIdentity(await response.json(), secrets.allowedEmails);
       stage = 'rate_limit';
-      await rateLimit(db, session.sub, 'mcp', 120, 60);
+      await rateLimit(db, session.sub, 'mcp', 120, 60).catch(() => {
+        throw unavailable(429, 60);
+      });
       return session;
-    } catch {
+    } catch (e) {
+      // The HTTP transport answers a thrown Response verbatim.
+      if (e instanceof Response) throw e;
       return denied();
     }
   };
@@ -130,12 +162,11 @@ export function validateOAuthRequest(params: URLSearchParams, baseUrl: string, a
     authorize &&
     (params.getAll('redirect_uri').length !== 1 || !isAllowedCallback(params.get('redirect_uri')))
   )
-    throw new OAuthProxyError(
-      'invalid_redirect_uri',
-      'Use the ChatGPT callback or a native loopback callback',
-    );
+    throw new OAuthProxyError('invalid_redirect_uri', CALLBACK_HINT);
   const resources = params.getAll('resource');
-  if (resources.some((x) => x !== baseUrl) || resources.length > 1)
+  // Clients built on the MCP SDK send the canonical origin with a trailing slash; some send the endpoint.
+  const accepted = [baseUrl, baseUrl + '/', baseUrl + '/mcp'];
+  if (resources.some((x) => !accepted.includes(x)) || resources.length > 1)
     throw new OAuthProxyError('invalid_target', 'Resource does not match this server');
   const scope = params.get('scope');
   if (scope && scope.split(' ').some((s) => !SCOPES.includes(s)))
@@ -196,9 +227,15 @@ export function authRoutes(
   accessMode: 'read-only' | 'read-write' = 'read-write',
 ) {
   const app = server.getApp();
-  app.onError((e, c) =>
-    c.json(e instanceof OAuthProxyError ? e.toJSON() : { error: 'server_error' }, 400),
-  );
+  type Context = Parameters<Parameters<typeof app.onError>[0]>[1];
+  // Clients drop the whole sign-in on a 400 from the token endpoint, so outages answer 503 there.
+  const oauthFailure = (c: Context, e: unknown) => {
+    const body = e instanceof OAuthProxyError ? e.toJSON() : { error: 'server_error' };
+    const outage = c.req.path === '/oauth/token' && body.error === 'server_error';
+    if (outage) c.header('Retry-After', '5');
+    return c.json(body, outage ? 503 : 400);
+  };
+  app.onError((e, c) => oauthFailure(c, e));
   const signingKey = new TextEncoder().encode(consentKey);
   const codeBindings = new FirestoreTokenStore(db);
   const cookieName = '__Host-classic_mail_oauth';
@@ -217,6 +254,65 @@ export function authRoutes(
         throw new OAuthProxyError('server_error', 'Invalid token expiration');
       await codeBindings.save('issued-' + kind + ':' + token, { clientId }, ttl);
     }
+  }
+  /** Keyed by the presented token itself: the database alone can neither find nor decrypt an entry. */
+  const replayCipherKey = (token: string) =>
+    createHash('sha256')
+      .update('refresh-replay-key:' + token)
+      .digest();
+  async function rememberRotation(
+    token: string,
+    clientId: string,
+    clientSecret: string | undefined,
+    tokens: object,
+  ) {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', replayCipherKey(token), iv);
+    const sealed = Buffer.concat([
+      cipher.update(JSON.stringify({ tokens, issuedAt: Date.now() }), 'utf8'),
+      cipher.final(),
+    ]);
+    await codeBindings.save(
+      'rotated-refresh:' + token,
+      {
+        clientId,
+        clientSecretHash: digest(clientSecret ?? ''),
+        iv: iv.toString('base64'),
+        tag: cipher.getAuthTag().toString('base64'),
+        sealed: sealed.toString('base64'),
+      },
+      REFRESH_REPLAY_SECONDS,
+    );
+  }
+  /**
+   * A client whose first response was lost (for example during a cold start) retries with the token
+   * it still holds. Without this window that retry would end the sign-in permanently.
+   */
+  async function replayRotation(token: string, clientId: string, clientSecret?: string) {
+    const record = (await codeBindings.get('rotated-refresh:' + token)) as {
+      clientId: string;
+      clientSecretHash: string;
+      iv: string;
+      tag: string;
+      sealed: string;
+    } | null;
+    if (!record || record.clientId !== clientId) return null;
+    if (record.clientSecretHash !== digest(clientSecret ?? ''))
+      throw new OAuthProxyError('invalid_client', 'Client authentication failed');
+    const decipher = createDecipheriv(
+      'aes-256-gcm',
+      replayCipherKey(token),
+      Buffer.from(record.iv, 'base64'),
+    );
+    decipher.setAuthTag(Buffer.from(record.tag, 'base64'));
+    const { tokens, issuedAt } = JSON.parse(
+      Buffer.concat([
+        decipher.update(Buffer.from(record.sealed, 'base64')),
+        decipher.final(),
+      ]).toString('utf8'),
+    ) as { tokens: { expires_in: number }; issuedAt: number };
+    const elapsed = Math.ceil((Date.now() - issuedAt) / 1000);
+    return { ...tokens, expires_in: Math.max(1, tokens.expires_in - elapsed) };
   }
   async function binding(req: Request, transaction: string | null) {
     const cookie = req.headers
@@ -247,7 +343,7 @@ export function authRoutes(
     try {
       await next();
     } catch (e) {
-      return c.json(e instanceof OAuthProxyError ? e.toJSON() : { error: 'server_error' }, 400);
+      return oauthFailure(c, e);
     }
   });
   app.post('/oauth/register', async (c) => {
@@ -262,7 +358,7 @@ export function authRoutes(
       return c.json(
         {
           error: 'invalid_redirect_uri',
-          error_description: 'Use the ChatGPT callback or a native loopback callback',
+          error_description: CALLBACK_HINT,
         },
         400,
       );
@@ -398,17 +494,34 @@ export function authRoutes(
       const record = (await codeBindings.get('issued-refresh:' + token)) as {
         clientId: string;
       } | null;
+      if (!record) {
+        const replayed = token && (await replayRotation(token, client_id, client_secret));
+        if (replayed) return c.json(replayed);
+      }
       if (!record || record.clientId !== client_id)
         throw new OAuthProxyError('invalid_grant', 'Refresh token binding mismatch');
-      // The library atomically consumes its mapping, so concurrent replays cannot both succeed.
-      const tokens = await proxy.exchangeRefreshToken({
-        client_id,
-        client_secret,
-        grant_type: grant,
-        refresh_token: token,
-        scope: params.get('scope') ?? undefined,
-      });
+      // The library atomically consumes its mapping, so concurrent requests rotate only once.
+      let tokens;
+      try {
+        tokens = await proxy.exchangeRefreshToken({
+          client_id,
+          client_secret,
+          grant_type: grant,
+          refresh_token: token,
+          scope: params.get('scope') ?? undefined,
+        });
+      } catch (e) {
+        if (!(e instanceof OAuthProxyError) || !/already used/.test(e.description ?? '')) throw e;
+        // A parallel request is rotating this token right now: hand out its result.
+        for (let attempt = 0; attempt < 40; attempt++) {
+          const replayed = await replayRotation(token, client_id, client_secret);
+          if (replayed) return c.json(replayed);
+          await delay(200);
+        }
+        throw e;
+      }
       await rememberTokens(tokens, client_id);
+      await rememberRotation(token, client_id, client_secret, tokens);
       await codeBindings.delete('issued-refresh:' + token);
       return c.json(tokens);
     }

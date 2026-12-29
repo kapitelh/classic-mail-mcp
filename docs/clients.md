@@ -60,12 +60,19 @@ For a JSON-configured local MCP client, replace paths and UID/GID with your actu
 
 Do not use `-t`: terminal decoration would corrupt MCP's JSON stream. Stdio trusts the local process that launches the server and does not use bearer/OAuth authentication. A bearer-mode JSON configuration is also accepted for stdio; its bearer token is unused.
 
-## Remote OAuth / ChatGPT
+## Remote OAuth / ChatGPT and Claude
 
 Deploy first, using [the OAuth guide](deployment.md). Enter `https://YOUR-SERVICE/mcp` in the client's remote MCP setup and choose OAuth. Leave manual bearer tokens and custom authorization headers empty.
 
 The server supports dynamic client registration. **Do not enter the Google OAuth client secret in your MCP client**: that secret belongs only in the server configuration. Sign in using the single Google account listed in `allowedEmails`.
 
-The allowlist accepts the ChatGPT callback `https://chatgpt.com/connector_platform_oauth_redirect` and native loopback callbacks shaped as `http://127.0.0.1:PORT/callback` or `http://localhost:PORT/callback/OPAQUE_ID`. Other clients/hosted callbacks may require code changes and a security review. This is not a claim of compatibility with every MCP client.
+The allowlist accepts the ChatGPT callback `https://chatgpt.com/connector_platform_oauth_redirect`, the Claude callback `https://claude.ai/api/mcp/auth_callback` (web, Desktop, mobile and Cowork) and native loopback callbacks shaped as `http://127.0.0.1:PORT/callback` or `http://localhost:PORT/callback/OPAQUE_ID`. Other clients/hosted callbacks may require code changes and a security review. This is not a claim of compatibility with every MCP client.
+
+For Claude Code:
+
+```sh
+claude mcp add --scope user --transport http classic-mail https://YOUR-SERVICE/mcp
+claude mcp login classic-mail
+```
 
 After authentication, refresh the client's tools and run `list_accounts`, `check_connection` and a real `search_messages` call. Authentication alone does not prove action discovery or mailbox access. Client product names and settings can change; this project is independent of OpenAI.
